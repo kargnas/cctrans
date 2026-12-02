@@ -630,6 +630,9 @@ private struct OnboardingLeftPane: View {
         } else if model.hasTranslated {
             Button("Done") { finish() }
                 .keyboardShortcut(.defaultAction)
+        } else {
+            // No default-action shortcut: Return must not skip the test by accident.
+            Button("Skip") { skip() }
         }
     }
 
@@ -662,6 +665,13 @@ private struct OnboardingLeftPane: View {
             return
         }
         guard model.completeAfterSuccessfulTranslation() else { return }
+        model.onDismiss()
+    }
+
+    // Skipping Try It finishes onboarding the same way the title-bar close does;
+    // the programmatic close() below bypasses windowShouldClose, so mark it here.
+    private func skip() {
+        guard model.completeOnClose() else { return }
         model.onDismiss()
     }
 }
