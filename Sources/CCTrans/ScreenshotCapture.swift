@@ -20,7 +20,7 @@ enum ScreenshotCaptureError: LocalizedError {
         case .noRetainedScreenshot:
             "No screenshot to translate. Capture one with ⇧⌘2 first."
         case .encodingFailed:
-            "Could not encode the screenshot as PNG."
+            "Could not encode the screenshot."
         case .selectionCancelled:
             "Screenshot selection was cancelled."
         case .selectionInProgress:
@@ -32,18 +32,17 @@ enum ScreenshotCaptureError: LocalizedError {
 }
 
 struct ScreenContextCaptureResult {
-    let pngData: Data?
+    let jpegData: Data?
     let diagnostic: String?
 }
 
 enum ScreenshotCapture {
     // ponytail: 700 KiB keeps base64 JSON below the observed HTTP/3 upload stall;
     // raise this only after the managed API accepts binary/multipart image bodies.
-    private static let maximumTranslationPNGBytes = 700 * 1024
-
-    static func captureMainDisplayPNG() async throws -> Data {
-        try await captureMainDisplayPNG(outputScale: .point1x)
-    }
+    private static let maximumTranslationImageBytes = 700 * 1024
+    // A dense 2560x1440 point screen is ~1.4 MB as PNG but ~360 KB as JPEG at 0.8, so the
+    // context screenshot usually keeps full point resolution (small UI text stays readable) under the cap.
+    private static let screenContextJPEGQuality = 0.8
 
     static func captureSelectedRegionPNG() async throws -> Data {
         if !CGPreflightScreenCaptureAccess() {
@@ -57,11 +56,11 @@ enum ScreenshotCapture {
         }.value
     }
 
-    static func captureMainDisplayContextPNGIfAvailable() async -> ScreenContextCaptureResult {
+    static func captureScreenContextIfAvailable() async -> ScreenContextCaptureResult {
         if CGPreflightScreenCaptureAccess() {
             do {
-                let data = try await captureWithScreenCaptureKit(outputScale: .contextCrop)
-                return ScreenContextCaptureResult(pngData: data, diagnostic: contextDiagnostic(prefix: "ScreenCaptureKit"))
+                let data = try await captureScreenContextWithScreenCaptureKit()
+                return ScreenContextCaptureResult(jpegData: data, diagnostic: contextDiagnostic(prefix: "ScreenCaptureKit"))
             } catch {
                 return captureContextWithScreencaptureFallback(prefix: "ScreenCaptureKit failed: \(error.localizedDescription)")
             }
@@ -70,32 +69,30 @@ enum ScreenshotCapture {
         // Automatic text context must never open a TCC prompt during Cmd+C.
         // In SwiftPM/VS Code dev runs, the debug executable and the .app bundle can have separate TCC identities;
         // calling /usr/sbin/screencapture here may show a prompt even when the packaged app is already approved.
-        return ScreenContextCaptureResult(pngData: nil, diagnostic: "Screen Recording preflight denied; skipped automatic context capture")
+        return ScreenContextCaptureResult(jpegData: nil, diagnostic: "Screen Recording preflight denied; skipped automatic context capture")
     }
 
-    static func captureMainDisplayContextPNG() async throws -> Data {
-        try await captureMainDisplayPNG(outputScale: .contextCrop)
-    }
-
-    private static func captureMainDisplayPNG(outputScale: OutputScale) async throws -> Data {
-        if CGPreflightScreenCaptureAccess() {
-            return try await captureWithScreenCaptureKit(outputScale: outputScale)
-        }
-
-        guard CGRequestScreenCaptureAccess() else {
+    static func captureScreenContext() async throws -> Data {
+        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
             throw ScreenshotCaptureError.permissionDenied
         }
-        return try await captureWithScreenCaptureKit(outputScale: outputScale)
+        return try await captureScreenContextWithScreenCaptureKit()
     }
 
-    private static func captureWithScreenCaptureKit(outputScale: OutputScale) async throws -> Data {
+    private static func captureScreenContextWithScreenCaptureKit() async throws -> Data {
         let content = try await shareableContent()
         let mainDisplayID = CGMainDisplayID()
         guard let display = content.displays.first(where: { $0.displayID == mainDisplayID }) ?? content.displays.first else {
             throw ScreenshotCaptureError.captureFailed
         }
 
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        // Models copy a translation that is visible on screen instead of translating the selection,
+        // so the previous translation toast and every other CCTrans window stay out of the context.
+        let ownApplications = content.applications.filter {
+            $0.processID == ProcessInfo.processInfo.processIdentifier
+                || $0.bundleIdentifier.hasPrefix(SharedAppStorage.productAppIdentifier)
+        }
+        let filter = SCContentFilter(display: display, excludingApplications: ownApplications, exceptingWindows: [])
         filter.includeMenuBar = true
 
         let configuration = SCStreamConfiguration()
@@ -106,35 +103,20 @@ enum ScreenshotCapture {
         configuration.showsCursor = false
 
         let image = try await captureImage(filter: filter, configuration: configuration)
-        let bitmap = NSBitmapImageRep(cgImage: image)
-        guard let data = bitmap.representation(using: .png, properties: [:]) else {
-            throw ScreenshotCaptureError.encodingFailed
-        }
-
-        return data
+        return try screenContextJPEG(image)
     }
 
     private static func captureSelectedRegionWithSystemScreencapture() throws -> Data {
-        try captureWithSystemScreencapture(
+        // Retina native pixels can push the base64 JSON body past Vapor's request limit.
+        // Start at one logical pixel per point; the shared byte cap may shrink it further.
+        try resizedPNGDataIfNeeded(captureWithSystemScreencapture(
             arguments: ["-i", "-s", "-x", "-t", "png"],
-            // Retina native pixels can push the base64 JSON body past Vapor's request limit.
-            // Start at one logical pixel per point; the shared byte cap may shrink it further.
-            outputScale: .point1x,
             treatsMissingOutputAsCancellation: true
-        )
-    }
-
-    private static func captureWithSystemScreencapture(outputScale: OutputScale) throws -> Data {
-        try captureWithSystemScreencapture(
-            arguments: ["-x", "-t", "png"],
-            outputScale: outputScale,
-            treatsMissingOutputAsCancellation: false
-        )
+        ))
     }
 
     private static func captureWithSystemScreencapture(
         arguments: [String],
-        outputScale: OutputScale,
         treatsMissingOutputAsCancellation: Bool
     ) throws -> Data {
         let fileURL = FileManager.default.temporaryDirectory
@@ -173,24 +155,59 @@ enum ScreenshotCapture {
             }
             throw ScreenshotCaptureError.captureFailed
         }
-        return try resizedPNGDataIfNeeded(data, outputScale: outputScale)
+        return data
     }
 
     private static func captureContextWithScreencaptureFallback(prefix: String) -> ScreenContextCaptureResult {
         do {
-            let data = try captureWithSystemScreencapture(outputScale: .contextCrop)
-            return ScreenContextCaptureResult(pngData: data, diagnostic: contextDiagnostic(prefix: "screencapture fallback"))
+            let png = try captureWithSystemScreencapture(arguments: ["-x", "-t", "png"], treatsMissingOutputAsCancellation: false)
+            guard let image = NSBitmapImageRep(data: png)?.cgImage else {
+                throw ScreenshotCaptureError.encodingFailed
+            }
+            return ScreenContextCaptureResult(
+                jpegData: try screenContextJPEG(image),
+                diagnostic: contextDiagnostic(prefix: "screencapture fallback")
+            )
         } catch {
             return ScreenContextCaptureResult(
-                pngData: nil,
+                jpegData: nil,
                 diagnostic: "\(prefix); screencapture fallback failed: \(error.localizedDescription)"
             )
         }
     }
 
-    private static func resizedPNGDataIfNeeded(_ data: Data, outputScale: OutputScale) throws -> Data {
-        guard outputScale == .point1x || outputScale == .contextCrop,
-              let source = NSBitmapImageRep(data: data)?.cgImage else {
+    /// One image pixel per display point: ScreenCaptureKit already captures at that size, while
+    /// `screencapture` returns Retina pixels. Photo-heavy or 1x 4K screens shrink until under the cap.
+    private static func screenContextJPEG(_ image: CGImage) throws -> Data {
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        var current = image.width > Int(bounds.width.rounded())
+            ? try scaled(image, width: Int(bounds.width.rounded()), height: Int(bounds.height.rounded()))
+            : image
+        var data = try jpegData(current)
+        while data.count > maximumTranslationImageBytes {
+            let scale = sqrt(Double(maximumTranslationImageBytes) / Double(data.count)) * 0.9
+            current = try scaled(
+                image,
+                width: max(1, Int((Double(current.width) * scale).rounded())),
+                height: max(1, Int((Double(current.height) * scale).rounded()))
+            )
+            data = try jpegData(current)
+        }
+        return data
+    }
+
+    private static func jpegData(_ image: CGImage) throws -> Data {
+        guard let data = NSBitmapImageRep(cgImage: image).representation(
+            using: .jpeg,
+            properties: [.compressionFactor: screenContextJPEGQuality]
+        ) else {
+            throw ScreenshotCaptureError.encodingFailed
+        }
+        return data
+    }
+
+    private static func resizedPNGDataIfNeeded(_ data: Data) throws -> Data {
+        guard let source = NSBitmapImageRep(data: data)?.cgImage else {
             return data
         }
 
@@ -200,46 +217,52 @@ enum ScreenshotCapture {
             bounds.width / CGFloat(source.width),
             bounds.height / CGFloat(source.height)
         )
-        let byteScale = data.count > maximumTranslationPNGBytes
-            ? min(0.9, sqrt(Double(maximumTranslationPNGBytes) / Double(data.count)) * 0.9)
+        let byteScale = data.count > maximumTranslationImageBytes
+            ? min(0.9, sqrt(Double(maximumTranslationImageBytes) / Double(data.count)) * 0.9)
             : 1
         var scale = min(displayScale, CGFloat(byteScale))
         var image = source
         var resized = data
 
         while scale < 1 {
-            let targetWidth = max(1, Int((CGFloat(image.width) * scale).rounded()))
-            let targetHeight = max(1, Int((CGFloat(image.height) * scale).rounded()))
-            guard let context = CGContext(
-                data: nil,
-                width: targetWidth,
-                height: targetHeight,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else {
-                throw ScreenshotCaptureError.encodingFailed
-            }
-
-            context.interpolationQuality = .high
-            context.draw(source, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-            guard let resizedImage = context.makeImage() else {
-                throw ScreenshotCaptureError.encodingFailed
-            }
-            image = resizedImage
+            image = try scaled(
+                source,
+                width: max(1, Int((CGFloat(image.width) * scale).rounded())),
+                height: max(1, Int((CGFloat(image.height) * scale).rounded()))
+            )
 
             let bitmap = NSBitmapImageRep(cgImage: image)
             guard let encoded = bitmap.representation(using: .png, properties: [:]) else {
                 throw ScreenshotCaptureError.encodingFailed
             }
             resized = encoded
-            scale = resized.count > maximumTranslationPNGBytes
-                ? min(0.9, CGFloat(sqrt(Double(maximumTranslationPNGBytes) / Double(resized.count)) * 0.9))
+            scale = resized.count > maximumTranslationImageBytes
+                ? min(0.9, CGFloat(sqrt(Double(maximumTranslationImageBytes) / Double(resized.count)) * 0.9))
                 : 1
         }
 
         return resized
+    }
+
+    private static func scaled(_ source: CGImage, width: Int, height: Int) throws -> CGImage {
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw ScreenshotCaptureError.encodingFailed
+        }
+
+        context.interpolationQuality = .high
+        context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let image = context.makeImage() else {
+            throw ScreenshotCaptureError.encodingFailed
+        }
+        return image
     }
 
     private static func contextDiagnostic(prefix: String) -> String {
@@ -283,10 +306,5 @@ enum ScreenshotCapture {
                 continuation.resume(returning: image)
             }
         }
-    }
-
-    private enum OutputScale {
-        case point1x
-        case contextCrop
     }
 }

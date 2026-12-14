@@ -129,7 +129,7 @@ public final class TranslationService: @unchecked Sendable {
         settings: TranslatorSettings,
         credentials: TranslatorCredentials,
         style: TranslationStyle? = nil,
-        contextImagePNGData: Data? = nil,
+        screenContextJPEG: Data? = nil,
         onPartial: (@Sendable (String) -> Void)? = nil
     ) async throws -> TranslationResult {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -167,7 +167,7 @@ public final class TranslationService: @unchecked Sendable {
                 text: trimmed,
                 settings: settings,
                 credentials: credentials,
-                contextImagePNGData: contextImagePNGData,
+                screenContextJPEG: screenContextJPEG,
                 languages: languages,
                 style: style,
                 onPartial: onPartial
@@ -175,7 +175,7 @@ public final class TranslationService: @unchecked Sendable {
         case .kargnasManaged:
             return try await translateWithManaged(
                 text: trimmed,
-                imageDataURL: nil,
+                imageDataURL: screenContextJPEG.map { "data:image/jpeg;base64,\($0.base64EncodedString())" },
                 mode: "text",
                 languages: languages,
                 credentials: credentials
@@ -453,7 +453,7 @@ public final class TranslationService: @unchecked Sendable {
         text: String,
         settings: TranslatorSettings,
         credentials: TranslatorCredentials,
-        contextImagePNGData: Data?,
+        screenContextJPEG: Data?,
         languages: ResolvedTranslationLanguages,
         style: TranslationStyle?,
         onPartial: (@Sendable (String) -> Void)? = nil
@@ -461,10 +461,10 @@ public final class TranslationService: @unchecked Sendable {
         let key = try require(credentials.openRouterAPIKey, named: "OPENROUTER_API_KEY")
         // Text translation always uses the selected text model. A screen-context
         // image is only attached upstream when that model is vision-capable
-        // (AppDelegate.contextImagePNGDataIfNeeded), so the chosen model handles the
+        // (TranslatorSettings.sendsScreenContext), so the chosen model handles the
         // image itself instead of silently switching to a different vision model.
         let model = settings.openRouterTextModel
-        if contextImagePNGData != nil,
+        if screenContextJPEG != nil,
            openRouterModelCapabilities(model)?.supportsVision == false {
             throw TranslationError.unsupportedImageModel(model)
         }
@@ -472,17 +472,17 @@ public final class TranslationService: @unchecked Sendable {
         // when a caller wants incremental output. Vision/disambiguation requests still use structured
         // JSON so the contextual "description" field survives. CLI/preview callers (onPartial == nil)
         // keep the blocking structured path so their description output is unchanged.
-        let isStreaming = contextImagePNGData == nil && onPartial != nil
+        let isStreaming = screenContextJPEG == nil && onPartial != nil
         let prompt = TranslationPromptBuilder.text(
             text: text,
             sourceLanguage: languages.sourceLanguage,
             targetLanguage: languages.targetLanguage,
-            hasScreenContext: contextImagePNGData != nil,
+            hasScreenContext: screenContextJPEG != nil,
             structured: !isStreaming,
             style: style
         )
         let userContent: Any
-        if let contextImagePNGData {
+        if let screenContextJPEG {
             userContent = [
                 [
                     "type": "text",
@@ -491,7 +491,7 @@ public final class TranslationService: @unchecked Sendable {
                 [
                     "type": "image_url",
                     "image_url": [
-                        "url": "data:image/png;base64,\(contextImagePNGData.base64EncodedString())",
+                        "url": "data:image/jpeg;base64,\(screenContextJPEG.base64EncodedString())",
                         "detail": "low",
                     ],
                 ],
@@ -500,7 +500,7 @@ public final class TranslationService: @unchecked Sendable {
             userContent = prompt.user
         }
 
-        let providerRouting: [String: Any] = contextImagePNGData == nil
+        let providerRouting: [String: Any] = screenContextJPEG == nil
             ? [
                 "sort": "throughput",
                 "preferred_max_latency": [
