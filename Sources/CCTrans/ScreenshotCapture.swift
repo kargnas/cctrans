@@ -39,10 +39,9 @@ struct ScreenContextCaptureResult {
 enum ScreenshotCapture {
     // ponytail: 700 KiB keeps base64 JSON below the observed HTTP/3 upload stall;
     // raise this only after the managed API accepts binary/multipart image bodies.
-    private static let maximumTranslationPNGBytes = 700 * 1024
+    private static let maximumTranslationImageBytes = 700 * 1024
     // A dense 2560x1440 point screen is ~1.4 MB as PNG but ~360 KB as JPEG at 0.8, so the
-    // context screenshot keeps full point resolution (small UI text stays readable) under the cap.
-    // ponytail: no byte cap here; add one if a 1x display wider than ~3000 points shows up.
+    // context screenshot usually keeps full point resolution (small UI text stays readable) under the cap.
     private static let screenContextJPEGQuality = 0.8
 
     static func captureSelectedRegionPNG() async throws -> Data {
@@ -178,13 +177,27 @@ enum ScreenshotCapture {
     }
 
     /// One image pixel per display point: ScreenCaptureKit already captures at that size, while
-    /// `screencapture` returns Retina pixels.
+    /// `screencapture` returns Retina pixels. Photo-heavy or 1x 4K screens shrink until under the cap.
     private static func screenContextJPEG(_ image: CGImage) throws -> Data {
         let bounds = CGDisplayBounds(CGMainDisplayID())
-        let pointImage = image.width > Int(bounds.width.rounded())
+        var current = image.width > Int(bounds.width.rounded())
             ? try scaled(image, width: Int(bounds.width.rounded()), height: Int(bounds.height.rounded()))
             : image
-        guard let data = NSBitmapImageRep(cgImage: pointImage).representation(
+        var data = try jpegData(current)
+        while data.count > maximumTranslationImageBytes {
+            let scale = sqrt(Double(maximumTranslationImageBytes) / Double(data.count)) * 0.9
+            current = try scaled(
+                image,
+                width: max(1, Int((Double(current.width) * scale).rounded())),
+                height: max(1, Int((Double(current.height) * scale).rounded()))
+            )
+            data = try jpegData(current)
+        }
+        return data
+    }
+
+    private static func jpegData(_ image: CGImage) throws -> Data {
+        guard let data = NSBitmapImageRep(cgImage: image).representation(
             using: .jpeg,
             properties: [.compressionFactor: screenContextJPEGQuality]
         ) else {
@@ -204,8 +217,8 @@ enum ScreenshotCapture {
             bounds.width / CGFloat(source.width),
             bounds.height / CGFloat(source.height)
         )
-        let byteScale = data.count > maximumTranslationPNGBytes
-            ? min(0.9, sqrt(Double(maximumTranslationPNGBytes) / Double(data.count)) * 0.9)
+        let byteScale = data.count > maximumTranslationImageBytes
+            ? min(0.9, sqrt(Double(maximumTranslationImageBytes) / Double(data.count)) * 0.9)
             : 1
         var scale = min(displayScale, CGFloat(byteScale))
         var image = source
@@ -223,8 +236,8 @@ enum ScreenshotCapture {
                 throw ScreenshotCaptureError.encodingFailed
             }
             resized = encoded
-            scale = resized.count > maximumTranslationPNGBytes
-                ? min(0.9, CGFloat(sqrt(Double(maximumTranslationPNGBytes) / Double(resized.count)) * 0.9))
+            scale = resized.count > maximumTranslationImageBytes
+                ? min(0.9, CGFloat(sqrt(Double(maximumTranslationImageBytes) / Double(resized.count)) * 0.9))
                 : 1
         }
 
