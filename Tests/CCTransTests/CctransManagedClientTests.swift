@@ -421,6 +421,32 @@ struct CctransManagedClientTests {
         #expect(result.providerTitle == "CCTrans Cloud")
     }
 
+    @Test func translationServiceSendsScreenContextWithManagedTextRequest() async throws {
+        let captured = RequestCapture()
+        let client = CctransManagedClient(
+            session: makeManagedSession { request in
+                captured.record(request)
+                return (200, json(["ok": true, "result": ["kind": "text", "text": "이슈", "imageUrl": NSNull()]]))
+            },
+            attestor: nil
+        )
+        let service = TranslationService(managedClient: client)
+        let screen = Data([0xFF, 0xD8, 0xFF])
+
+        let result = try await service.translateText(
+            "Issues",
+            settings: TranslatorSettings(provider: .kargnasManaged, includeScreenContextForLLM: true),
+            credentials: TranslatorCredentials(openRouterAPIKey: nil, huggingFaceToken: nil, cctransDevToken: "cctdev_test"),
+            screenContextJPEG: screen
+        )
+
+        #expect(result.text == "이슈")
+        let body = try #require(captured.request(path: "/translate")?.jsonBody)
+        #expect(body["mode"] as? String == "text")
+        #expect(body["text"] as? String == "Issues")
+        #expect(body["image"] as? String == "data:image/jpeg;base64,\(screen.base64EncodedString())")
+    }
+
     @Test func translationServiceMapsBlockedToManagedBlockedError() async throws {
         let client = CctransManagedClient(
             session: makeManagedSession { _ in

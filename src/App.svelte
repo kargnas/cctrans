@@ -1214,7 +1214,7 @@
             <label class="setting-row toggle-row">
               <span class="setting-copy">
                 <strong>Send Screen as Context</strong>
-                <span class="setting-note">Attach the whole screen to OpenRouter vision models for extra context. Off by default — it increases token cost and shares your screen with the provider.</span>
+                <span class="setting-note">Attach a screenshot of your whole screen when translating copied text with CCTrans Cloud or an OpenRouter Text + Image model, so terms are translated in context. Off by default — it shares your screen with the translation service and adds image tokens to OpenRouter costs.</span>
               </span>
               <input
                 class="switch-input"

@@ -68,7 +68,7 @@ $ dist/CCTrans.app/Contents/MacOS/CCTrans --translate-text-once \
 
 That run took 2.5 s warm on Apple Silicon, fully offline.
 
-Pick an **OpenRouter LLM** instead and CCTrans silently attaches a downscaled screenshot of your current screen as context (only when Screen Recording is already granted), so short ambiguous snippets get translated the way the page around them means it.
+Pick **CCTrans Cloud** or an **OpenRouter Text + Image model** instead and turn on **Send Screen as Context** in Settings: CCTrans then attaches a screenshot of your current screen as context (only when Screen Recording is already granted, and without CCTrans's own windows), so short ambiguous snippets get translated the way the page around them means it.
 
 ## Local Models, Measured
 

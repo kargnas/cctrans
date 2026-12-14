@@ -1403,16 +1403,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             do {
-                let screenContext = await contextImagePNGDataIfNeeded(settings: settings)
+                // Caret-localized cropping was removed (App Review 2.4.5), so the context is the whole display.
+                let screenContext = settings.sendsScreenContext
+                    ? await ScreenshotCapture.captureScreenContextIfAvailable()
+                    : ScreenContextCaptureResult(jpegData: nil, diagnostic: nil)
                 guard !Task.isCancelled else {
                     return
                 }
-                let imageInfo = Self.imageInfo(for: screenContext.pngData, diagnostic: screenContext.diagnostic)
+                let imageInfo = Self.imageInfo(for: screenContext.jpegData, diagnostic: screenContext.diagnostic)
                 let result = try await translationService.translateText(
                     text,
                     settings: settings,
                     credentials: credentialsProvider.credentials(),
-                    contextImagePNGData: screenContext.pngData,
+                    screenContextJPEG: screenContext.jpegData,
                     onPartial: { [weak self] partial in
                         Task { @MainActor in
                             self?.showTranslationPartial(
@@ -1454,20 +1457,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         currentTextTranslationTask = task
-    }
-
-    private func contextImagePNGDataIfNeeded(settings: TranslatorSettings) async -> ScreenContextCaptureResult {
-        // Off by default: attach a full-screen context screenshot only when the user opts in
-        // (includeScreenContextForLLM) AND the selected OpenRouter text model accepts images.
-        // Text-only models would otherwise force a silent switch to a vision model and fail.
-        // Caret-localized cropping was removed (App Review 2.4.5), so this sends the whole display.
-        guard settings.includeScreenContextForLLM,
-              settings.provider == .openRouter,
-              OpenRouterModelCatalog.model(id: settings.openRouterTextModel)?.supportsVision == true else {
-            return ScreenContextCaptureResult(pngData: nil, diagnostic: nil)
-        }
-
-        return await ScreenshotCapture.captureMainDisplayContextPNGIfAvailable()
     }
 
     @MainActor

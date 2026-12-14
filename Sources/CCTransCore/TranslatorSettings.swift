@@ -274,6 +274,22 @@ public extension TranslatorSettings {
         }
         return settings
     }
+
+    /// Whether a copied-text translation carries a screenshot of the screen as context.
+    /// CCTrans Cloud picks a vision model on the server; OpenRouter needs a selected text model that reads images.
+    var sendsScreenContext: Bool {
+        guard includeScreenContextForLLM else {
+            return false
+        }
+        switch provider {
+        case .kargnasManaged:
+            return true
+        case .openRouter:
+            return OpenRouterModelCatalog.model(id: openRouterTextModel)?.supportsVision == true
+        case .localHyMT2, .appleTranslation:
+            return false
+        }
+    }
 }
 
 public struct TranslatorCredentials: Equatable, Sendable {

@@ -251,8 +251,8 @@ if CommandLine.arguments.contains("--translate-text-once") {
         runAppleTranslationOneShot(text: text, settings: settings, emitPartials: emitPartials)
     }
     let credentials = CredentialsProvider().credentials()
-    let contextImagePNGData: Data? = if CommandLine.arguments.contains("--with-screen-context") {
-        try await ScreenshotCapture.captureMainDisplayContextPNG()
+    let screenContextJPEG: Data? = if CommandLine.arguments.contains("--with-screen-context") {
+        try await ScreenshotCapture.captureScreenContext()
     } else {
         nil
     }
@@ -281,7 +281,7 @@ if CommandLine.arguments.contains("--translate-text-once") {
         text,
         settings: settings,
         credentials: credentials,
-        contextImagePNGData: contextImagePNGData,
+        screenContextJPEG: screenContextJPEG,
         onPartial: onPartial
     )
     if emitPartials {

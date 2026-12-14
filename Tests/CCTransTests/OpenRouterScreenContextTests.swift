@@ -50,7 +50,7 @@ struct OpenRouterScreenContextTests {
             "Translate this.",
             settings: settings,
             credentials: TranslatorCredentials(openRouterAPIKey: "test-key", huggingFaceToken: nil),
-            contextImagePNGData: Data([0x89, 0x50, 0x4E, 0x47])
+            screenContextJPEG: Data([0xFF, 0xD8, 0xFF])
         )
 
         #expect(result.text == "화면 컨텍스트 번역")
@@ -85,7 +85,7 @@ struct OpenRouterScreenContextTests {
             "it",
             settings: settings,
             credentials: TranslatorCredentials(openRouterAPIKey: "test-key", huggingFaceToken: nil),
-            contextImagePNGData: Data([0x89, 0x50, 0x4E, 0x47])
+            screenContextJPEG: Data([0xFF, 0xD8, 0xFF])
         )
 
         #expect(result.text == "그것")
@@ -139,7 +139,7 @@ struct OpenRouterScreenContextTests {
                 "Translate this.",
                 settings: settings,
                 credentials: TranslatorCredentials(openRouterAPIKey: "test-key", huggingFaceToken: nil),
-                contextImagePNGData: Data([0x89, 0x50, 0x4E, 0x47])
+                screenContextJPEG: Data([0xFF, 0xD8, 0xFF])
             )
         }
     }

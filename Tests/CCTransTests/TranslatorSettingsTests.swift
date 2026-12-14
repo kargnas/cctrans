@@ -159,3 +159,15 @@ import Testing
     #expect(settings.openRouterTextModel == "~google/gemini-flash-latest")
     #expect(settings.openRouterVisionModel == "custom/vision-model")
 }
+
+@Test func screenContextIsSentOnlyWhenEnabledForAProviderThatCanReadIt() throws {
+    let visionModel = try #require(OpenRouterModelCatalog.models.first { $0.supportsVision }).id
+    let textOnlyModel = try #require(OpenRouterModelCatalog.models.first { !$0.supportsVision }).id
+
+    #expect(!TranslatorSettings(provider: .kargnasManaged).sendsScreenContext)
+    #expect(TranslatorSettings(provider: .kargnasManaged, includeScreenContextForLLM: true).sendsScreenContext)
+    #expect(TranslatorSettings(provider: .openRouter, openRouterTextModel: visionModel, includeScreenContextForLLM: true).sendsScreenContext)
+    #expect(!TranslatorSettings(provider: .openRouter, openRouterTextModel: textOnlyModel, includeScreenContextForLLM: true).sendsScreenContext)
+    #expect(!TranslatorSettings(provider: .appleTranslation, includeScreenContextForLLM: true).sendsScreenContext)
+    #expect(!TranslatorSettings(provider: .localHyMT2, includeScreenContextForLLM: true).sendsScreenContext)
+}
