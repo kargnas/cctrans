@@ -1247,14 +1247,14 @@ async fn run_retranslate_off_main_thread(
     .map_err(|error| format!("Retranslation task failed: {error}"))?
 }
 
-// One NDJSON event from the streaming retranslate CLI (`--emit-partials`): `partial` carries the
-// cumulative text-so-far for live rendering, `final` the cleaned result. Unknown lines are ignored.
 #[derive(Deserialize)]
 struct PreviewStreamEvent {
     #[serde(default)]
     partial: Option<String>,
     #[serde(default, rename = "final")]
     final_text: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 // A screenshot result's `original_text` is only a placeholder (the input was an image, not text).
@@ -1273,6 +1273,7 @@ fn stream_retranslation(
         .take()
         .ok_or("Could not capture retranslation output.")?;
     let mut text = String::new();
+    let mut error_message = None;
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         let Ok(event) = serde_json::from_str::<PreviewStreamEvent>(line.trim()) else {
             continue;
@@ -1282,19 +1283,20 @@ fn stream_retranslation(
             text = partial;
         } else if let Some(final_text) = event.final_text {
             text = final_text;
+        } else if event.error.is_some() {
+            error_message = event.error;
         }
     }
 
-    let output = child
-        .wait_with_output()
+    let status = child
+        .wait()
         .map_err(|error| format!("Could not read the retranslation result: {error}"))?;
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
-    if !output.status.success() {
-        return Err(first_non_empty(&stderr, "Translation failed."));
+    if !status.success() {
+        return Err(error_message.unwrap_or_else(|| "Translation failed.".to_string()));
     }
     if text.trim().is_empty() {
-        return Err(first_non_empty(&stderr, "Translation produced no text."));
+        return Err("Translation produced no text.".to_string());
     }
     Ok(text)
 }
@@ -1365,10 +1367,7 @@ fn retranslate_preview(
     );
     let binary = legacy_binary_path(app)?;
     let mut command = Command::new(&binary);
-    command
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(&args).stdout(Stdio::piped());
     // NSWorkspace launches this Tauri helper with cwd `/`, but the spawned Swift CLI
     // resolves `scripts/runtimes/<backend>.py` relative to its cwd. Pin the workspace
     // root so local-model retranslation does not fail with localModelUnavailable.
