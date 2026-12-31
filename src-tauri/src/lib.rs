@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use surfaces::{open_surface_window, AppSurface};
 use tauri::window::{Effect, EffectState, EffectsBuilder};
@@ -1264,6 +1264,41 @@ fn is_screenshot_placeholder(text: &str) -> bool {
     matches!(text.trim(), "[selected screenshot]" | "[screen screenshot]")
 }
 
+fn stream_retranslation(
+    mut child: Child,
+    mut on_partial: impl FnMut(&str),
+) -> Result<String, String> {
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("Could not capture retranslation output.")?;
+    let mut text = String::new();
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let Ok(event) = serde_json::from_str::<PreviewStreamEvent>(line.trim()) else {
+            continue;
+        };
+        if let Some(partial) = event.partial {
+            on_partial(&partial);
+            text = partial;
+        } else if let Some(final_text) = event.final_text {
+            text = final_text;
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("Could not read the retranslation result: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if !output.status.success() {
+        return Err(first_non_empty(&stderr, "Translation failed."));
+    }
+    if text.trim().is_empty() {
+        return Err(first_non_empty(&stderr, "Translation produced no text."));
+    }
+    Ok(text)
+}
+
 fn retranslate_preview(
     app: &AppHandle,
     settings: Settings,
@@ -1340,61 +1375,27 @@ fn retranslate_preview(
     if let Some(dir) = legacy_working_dir(app) {
         command.current_dir(dir);
     }
-    let mut child = command
+    let child = command
         .spawn()
         .map_err(|error| format!("Could not run {}: {error}", binary.display()))?;
 
-    // Stream each cumulative partial into the shared state file as it arrives so the toast grows the
-    // translation in place (matching the Cmd+C flow), instead of the text popping in fully formed.
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Could not capture retranslation output.".to_string())?;
-    let mut final_text: Option<String> = None;
-    for line in BufReader::new(stdout).lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(_) => break,
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        // Non-JSON noise (e.g. a local backend's diagnostics) is skipped, not fatal.
-        let event: PreviewStreamEvent = match serde_json::from_str(trimmed) {
-            Ok(event) => event,
-            Err(_) => continue,
-        };
-        if let Some(partial) = event.partial {
-            state.mode = "translated".to_string();
-            state.translated_text = partial;
-            state.translated_image_url = None;
-            state.error_text = None;
-            let _ = write_translation_preview_state(app, &state);
-        } else if let Some(text) = event.final_text {
-            final_text = Some(text);
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("Could not run {}: {error}", binary.display()))?;
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if output.status.success() {
-        // Prefer the explicit final line; fall back to the last streamed partial if it never arrived.
-        let text = final_text.unwrap_or_else(|| state.translated_text.clone());
-        if text.trim().is_empty() {
-            state.mode = "error".to_string();
-            state.error_text = Some(first_non_empty(&stderr, "Translation produced no text."));
-        } else {
+    let outcome = stream_retranslation(child, |partial| {
+        state.mode = "translated".to_string();
+        state.translated_text = partial.to_string();
+        state.translated_image_url = None;
+        state.error_text = None;
+        let _ = write_translation_preview_state(app, &state);
+    });
+    match outcome {
+        Ok(text) => {
             state.mode = "translated".to_string();
             state.translated_text = text;
             state.error_text = None;
         }
-    } else {
-        state.mode = "error".to_string();
-        state.error_text = Some(first_non_empty(&stderr, "Translation failed."));
+        Err(message) => {
+            state.mode = "error".to_string();
+            state.error_text = Some(message);
+        }
     }
     write_translation_preview_state(app, &state)?;
     Ok(state)
