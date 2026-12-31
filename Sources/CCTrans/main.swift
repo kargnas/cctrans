@@ -92,7 +92,7 @@ func emitPreviewStreamLine(_ object: [String: String]) {
     fflush(stdout)
 }
 
-func failTranslateTextOnce(_ error: Error, emitPartials: Bool) -> Never {
+func failOneShot(_ error: Error, emitPartials: Bool = false) -> Never {
     if emitPartials {
         emitPreviewStreamLine(["error": error.localizedDescription])
     } else {
@@ -241,7 +241,7 @@ func runAppleTranslationOneShot(text: String, settings: TranslatorSettings, emit
             }
             exit(0)
         } catch {
-            failTranslateTextOnce(error, emitPartials: emitPartials)
+            failOneShot(error, emitPartials: emitPartials)
         }
     }
     app.run()
@@ -298,7 +298,7 @@ if CommandLine.arguments.contains("--translate-text-once") {
         }
         exit(0)
     } catch {
-        failTranslateTextOnce(error, emitPartials: emitPartials)
+        failOneShot(error, emitPartials: emitPartials)
     }
 }
 
@@ -312,49 +312,57 @@ if CommandLine.arguments.contains("--github-star-smoke") {
 }
 
 if CommandLine.arguments.contains("--screenshot-once") {
-    let settings = oneShotSettings(defaultProvider: .openRouter)
-    let credentials = CredentialsProvider().credentials()
-    let data = try await ScreenshotCapture.captureSelectedRegionPNG()
-    let result = try await TranslationService(
-        openRouterModelCapabilities: SharedOpenRouterModelCache.capabilities(for:)
-    ).translateImage(pngData: data, settings: settings, credentials: credentials)
-    print(result.text)
-    exit(0)
+    do {
+        let settings = oneShotSettings(defaultProvider: .openRouter)
+        let credentials = CredentialsProvider().credentials()
+        let data = try await ScreenshotCapture.captureSelectedRegionPNG()
+        let result = try await TranslationService(
+            openRouterModelCapabilities: SharedOpenRouterModelCache.capabilities(for:)
+        ).translateImage(pngData: data, settings: settings, credentials: credentials)
+        print(result.text)
+        exit(0)
+    } catch {
+        failOneShot(error)
+    }
 }
 
 if let imagePath = argumentValue(after: "--screenshot-image") {
-    let settings = oneShotSettings(defaultProvider: .openRouter)
-    let credentials = CredentialsProvider().credentials()
-    let data = try Data(contentsOf: URL(fileURLWithPath: imagePath))
-    let result = try await TranslationService(
-        openRouterModelCapabilities: SharedOpenRouterModelCache.capabilities(for:)
-    ).translateImage(pngData: data, settings: settings, credentials: credentials)
-    var imageOutputPath: String?
-    if let outputPath = argumentValue(after: "--output-image"),
-       let imageURL = result.imageURL {
-        try writeImageResult(imageURL, to: outputPath)
-        imageOutputPath = outputPath
-    }
-
-    if CommandLine.arguments.contains("--json") {
-        printJSON(ScreenshotSmokeResult(
-            text: result.text,
-            model: result.model,
-            hasImageURL: result.imageURL != nil,
-            imageURLPrefix: result.imageURL.map { String($0.prefix(30)) },
-            imageOutputPath: imageOutputPath,
-            promptTokens: result.usage?.promptTokens,
-            completionTokens: result.usage?.completionTokens,
-            totalTokens: result.usage?.totalTokens,
-            costCredits: result.usage?.costCredits
-        ))
-    } else {
-        print(result.text)
-        if let imageURL = result.imageURL {
-            print(imageURL)
+    do {
+        let settings = oneShotSettings(defaultProvider: .openRouter)
+        let credentials = CredentialsProvider().credentials()
+        let data = try Data(contentsOf: URL(fileURLWithPath: imagePath))
+        let result = try await TranslationService(
+            openRouterModelCapabilities: SharedOpenRouterModelCache.capabilities(for:)
+        ).translateImage(pngData: data, settings: settings, credentials: credentials)
+        var imageOutputPath: String?
+        if let outputPath = argumentValue(after: "--output-image"),
+           let imageURL = result.imageURL {
+            try writeImageResult(imageURL, to: outputPath)
+            imageOutputPath = outputPath
         }
+
+        if CommandLine.arguments.contains("--json") {
+            printJSON(ScreenshotSmokeResult(
+                text: result.text,
+                model: result.model,
+                hasImageURL: result.imageURL != nil,
+                imageURLPrefix: result.imageURL.map { String($0.prefix(30)) },
+                imageOutputPath: imageOutputPath,
+                promptTokens: result.usage?.promptTokens,
+                completionTokens: result.usage?.completionTokens,
+                totalTokens: result.usage?.totalTokens,
+                costCredits: result.usage?.costCredits
+            ))
+        } else {
+            print(result.text)
+            if let imageURL = result.imageURL {
+                print(imageURL)
+            }
+        }
+        exit(0)
+    } catch {
+        failOneShot(error)
     }
-    exit(0)
 }
 
 let app = NSApplication.shared
