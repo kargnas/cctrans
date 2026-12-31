@@ -5809,6 +5809,46 @@ mod tests {
         assert_eq!(multiline.partial.as_deref(), Some("a\nb"));
     }
 
+    fn retranslate_with_fake_cli(script: &str) -> (Vec<String>, Result<String, String>) {
+        let child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut partials = Vec::new();
+        let outcome = stream_retranslation(child, |partial| partials.push(partial.to_string()));
+        (partials, outcome)
+    }
+
+    #[test]
+    fn retranslation_streams_partials_and_returns_the_final_text() {
+        let (partials, outcome) = retranslate_with_fake_cli(
+            r#"echo '{"partial":"안녕"}'; echo 'backend noise'; echo '{"final":"안녕하세요"}'"#,
+        );
+        assert_eq!(partials, ["안녕"]);
+        assert_eq!(outcome.as_deref(), Ok("안녕하세요"));
+    }
+
+    #[test]
+    fn failed_retranslation_shows_the_message_the_cli_reports() {
+        let (_, outcome) = retranslate_with_fake_cli(
+            r#"echo 'runtime noise' >&2; echo '{"error":"The engine is unavailable. Try again."}'; exit 1"#,
+        );
+        assert_eq!(
+            outcome,
+            Err("The engine is unavailable. Try again.".to_string())
+        );
+    }
+
+    #[test]
+    fn crashed_retranslation_never_shows_the_runtime_crash_text() {
+        let (_, outcome) = retranslate_with_fake_cli(
+            "echo 'Swift/ErrorType.swift:254: Fatal error: Error raised at top level' >&2; kill -TRAP $$",
+        );
+        assert_eq!(outcome, Err("Translation failed.".to_string()));
+    }
+
     #[test]
     fn toast_refresh_shows_when_result_replaces_loading_for_same_sequence() {
         assert!(toast_refresh_should_show(3, "loading", 2, None));
