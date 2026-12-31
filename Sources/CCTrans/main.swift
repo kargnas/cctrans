@@ -92,6 +92,15 @@ func emitPreviewStreamLine(_ object: [String: String]) {
     fflush(stdout)
 }
 
+func failOneShot(_ error: Error, emitPartials: Bool = false) -> Never {
+    if emitPartials {
+        emitPreviewStreamLine(["error": error.localizedDescription])
+    } else {
+        FileHandle.standardError.write(Data("ERROR: \(error.localizedDescription)\n".utf8))
+    }
+    exit(1)
+}
+
 struct ScreenshotSmokeResult: Encodable {
     var text: String
     var model: String
@@ -232,8 +241,7 @@ func runAppleTranslationOneShot(text: String, settings: TranslatorSettings, emit
             }
             exit(0)
         } catch {
-            FileHandle.standardError.write(Data("ERROR: \(error.localizedDescription)\n".utf8))
-            exit(1)
+            failOneShot(error, emitPartials: emitPartials)
         }
     }
     app.run()
@@ -250,49 +258,48 @@ if CommandLine.arguments.contains("--translate-text-once") {
     if settings.provider == .appleTranslation {
         runAppleTranslationOneShot(text: text, settings: settings, emitPartials: emitPartials)
     }
-    let credentials = CredentialsProvider().credentials()
-    let screenContextJPEG: Data? = if CommandLine.arguments.contains("--with-screen-context") {
-        try await ScreenshotCapture.captureScreenContext()
-    } else {
-        nil
-    }
-    // Each partial carries the cumulative text-so-far (TranslationService coalesces token deltas), so
-    // forwarding it verbatim lets the toast grow the text. nil when not streaming keeps the structured
-    // path (with its description field) unchanged for the plain CLI callers.
-    let onPartial: (@Sendable (String) -> Void)? = emitPartials
-        ? { @Sendable partial in emitPreviewStreamLine(["partial": partial]) }
-        : nil
-    let result = try await TranslationService(
-        // Inject the managed client so the CLI translate path (used by the toast's
-        // retranslate and by dev-token smoke tests) can reach CCTrans Cloud.
-        managedClient: CctransManagedClient(
-            attestor: CctransAppAttestor.shared,
-            appTransactionProvider: { await CctransAppTransactionProvider.shared.signedAppTransaction() },
-            appReceiptProvider: { await CctransAppTransactionProvider.shared.appStoreReceipt() },
-            bearerTokenProvider: {
-                try CctransAccountStorage.sessionCoordinator.loadToken()
-            },
-            invalidBearerHandler: { token in
-                try CctransAccountStorage.sessionCoordinator.clearIfTokenMatches(token)
-            }
-        ),
-        openRouterModelCapabilities: SharedOpenRouterModelCache.capabilities(for:)
-    ).translateText(
-        text,
-        settings: settings,
-        credentials: credentials,
-        screenContextJPEG: screenContextJPEG,
-        onPartial: onPartial
-    )
-    if emitPartials {
-        emitPreviewStreamLine(["final": result.text])
-    } else {
-        print(result.text)
-        if let description = result.description {
-            print(description)
+    do {
+        let credentials = CredentialsProvider().credentials()
+        let screenContextJPEG: Data? = if CommandLine.arguments.contains("--with-screen-context") {
+            try await ScreenshotCapture.captureScreenContext()
+        } else {
+            nil
         }
+        let onPartial: (@Sendable (String) -> Void)? = emitPartials
+            ? { @Sendable partial in emitPreviewStreamLine(["partial": partial]) }
+            : nil
+        let result = try await TranslationService(
+            managedClient: CctransManagedClient(
+                attestor: CctransAppAttestor.shared,
+                appTransactionProvider: { await CctransAppTransactionProvider.shared.signedAppTransaction() },
+                appReceiptProvider: { await CctransAppTransactionProvider.shared.appStoreReceipt() },
+                bearerTokenProvider: {
+                    try CctransAccountStorage.sessionCoordinator.loadToken()
+                },
+                invalidBearerHandler: { token in
+                    try CctransAccountStorage.sessionCoordinator.clearIfTokenMatches(token)
+                }
+            ),
+            openRouterModelCapabilities: SharedOpenRouterModelCache.capabilities(for:)
+        ).translateText(
+            text,
+            settings: settings,
+            credentials: credentials,
+            screenContextJPEG: screenContextJPEG,
+            onPartial: onPartial
+        )
+        if emitPartials {
+            emitPreviewStreamLine(["final": result.text])
+        } else {
+            print(result.text)
+            if let description = result.description {
+                print(description)
+            }
+        }
+        exit(0)
+    } catch {
+        failOneShot(error, emitPartials: emitPartials)
     }
-    exit(0)
 }
 
 if CommandLine.arguments.contains("--github-star-smoke") {
@@ -305,49 +312,57 @@ if CommandLine.arguments.contains("--github-star-smoke") {
 }
 
 if CommandLine.arguments.contains("--screenshot-once") {
-    let settings = oneShotSettings(defaultProvider: .openRouter)
-    let credentials = CredentialsProvider().credentials()
-    let data = try await ScreenshotCapture.captureSelectedRegionPNG()
-    let result = try await TranslationService(
-        openRouterModelCapabilities: SharedOpenRouterModelCache.capabilities(for:)
-    ).translateImage(pngData: data, settings: settings, credentials: credentials)
-    print(result.text)
-    exit(0)
+    do {
+        let settings = oneShotSettings(defaultProvider: .openRouter)
+        let credentials = CredentialsProvider().credentials()
+        let data = try await ScreenshotCapture.captureSelectedRegionPNG()
+        let result = try await TranslationService(
+            openRouterModelCapabilities: SharedOpenRouterModelCache.capabilities(for:)
+        ).translateImage(pngData: data, settings: settings, credentials: credentials)
+        print(result.text)
+        exit(0)
+    } catch {
+        failOneShot(error)
+    }
 }
 
 if let imagePath = argumentValue(after: "--screenshot-image") {
-    let settings = oneShotSettings(defaultProvider: .openRouter)
-    let credentials = CredentialsProvider().credentials()
-    let data = try Data(contentsOf: URL(fileURLWithPath: imagePath))
-    let result = try await TranslationService(
-        openRouterModelCapabilities: SharedOpenRouterModelCache.capabilities(for:)
-    ).translateImage(pngData: data, settings: settings, credentials: credentials)
-    var imageOutputPath: String?
-    if let outputPath = argumentValue(after: "--output-image"),
-       let imageURL = result.imageURL {
-        try writeImageResult(imageURL, to: outputPath)
-        imageOutputPath = outputPath
-    }
-
-    if CommandLine.arguments.contains("--json") {
-        printJSON(ScreenshotSmokeResult(
-            text: result.text,
-            model: result.model,
-            hasImageURL: result.imageURL != nil,
-            imageURLPrefix: result.imageURL.map { String($0.prefix(30)) },
-            imageOutputPath: imageOutputPath,
-            promptTokens: result.usage?.promptTokens,
-            completionTokens: result.usage?.completionTokens,
-            totalTokens: result.usage?.totalTokens,
-            costCredits: result.usage?.costCredits
-        ))
-    } else {
-        print(result.text)
-        if let imageURL = result.imageURL {
-            print(imageURL)
+    do {
+        let settings = oneShotSettings(defaultProvider: .openRouter)
+        let credentials = CredentialsProvider().credentials()
+        let data = try Data(contentsOf: URL(fileURLWithPath: imagePath))
+        let result = try await TranslationService(
+            openRouterModelCapabilities: SharedOpenRouterModelCache.capabilities(for:)
+        ).translateImage(pngData: data, settings: settings, credentials: credentials)
+        var imageOutputPath: String?
+        if let outputPath = argumentValue(after: "--output-image"),
+           let imageURL = result.imageURL {
+            try writeImageResult(imageURL, to: outputPath)
+            imageOutputPath = outputPath
         }
+
+        if CommandLine.arguments.contains("--json") {
+            printJSON(ScreenshotSmokeResult(
+                text: result.text,
+                model: result.model,
+                hasImageURL: result.imageURL != nil,
+                imageURLPrefix: result.imageURL.map { String($0.prefix(30)) },
+                imageOutputPath: imageOutputPath,
+                promptTokens: result.usage?.promptTokens,
+                completionTokens: result.usage?.completionTokens,
+                totalTokens: result.usage?.totalTokens,
+                costCredits: result.usage?.costCredits
+            ))
+        } else {
+            print(result.text)
+            if let imageURL = result.imageURL {
+                print(imageURL)
+            }
+        }
+        exit(0)
+    } catch {
+        failOneShot(error)
     }
-    exit(0)
 }
 
 let app = NSApplication.shared

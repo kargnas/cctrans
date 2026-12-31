@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use surfaces::{open_surface_window, AppSurface};
 use tauri::window::{Effect, EffectState, EffectsBuilder};
@@ -1247,14 +1247,14 @@ async fn run_retranslate_off_main_thread(
     .map_err(|error| format!("Retranslation task failed: {error}"))?
 }
 
-// One NDJSON event from the streaming retranslate CLI (`--emit-partials`): `partial` carries the
-// cumulative text-so-far for live rendering, `final` the cleaned result. Unknown lines are ignored.
 #[derive(Deserialize)]
 struct PreviewStreamEvent {
     #[serde(default)]
     partial: Option<String>,
     #[serde(default, rename = "final")]
     final_text: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 // A screenshot result's `original_text` is only a placeholder (the input was an image, not text).
@@ -1262,6 +1262,43 @@ struct PreviewStreamEvent {
 // sides agree on which previews have no real source text to re-run through the text translator.
 fn is_screenshot_placeholder(text: &str) -> bool {
     matches!(text.trim(), "[selected screenshot]" | "[screen screenshot]")
+}
+
+fn stream_retranslation(
+    mut child: Child,
+    mut on_partial: impl FnMut(&str),
+) -> Result<String, String> {
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("Could not capture retranslation output.")?;
+    let mut text = String::new();
+    let mut error_message = None;
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let Ok(event) = serde_json::from_str::<PreviewStreamEvent>(line.trim()) else {
+            continue;
+        };
+        if let Some(partial) = event.partial {
+            on_partial(&partial);
+            text = partial;
+        } else if let Some(final_text) = event.final_text {
+            text = final_text;
+        } else if event.error.is_some() {
+            error_message = event.error;
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|error| format!("Could not read the retranslation result: {error}"))?;
+
+    if !status.success() {
+        return Err(error_message.unwrap_or_else(|| "Translation failed.".to_string()));
+    }
+    if text.trim().is_empty() {
+        return Err("Translation produced no text.".to_string());
+    }
+    Ok(text)
 }
 
 fn retranslate_preview(
@@ -1330,71 +1367,34 @@ fn retranslate_preview(
     );
     let binary = legacy_binary_path(app)?;
     let mut command = Command::new(&binary);
-    command
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(&args).stdout(Stdio::piped());
     // NSWorkspace launches this Tauri helper with cwd `/`, but the spawned Swift CLI
     // resolves `scripts/runtimes/<backend>.py` relative to its cwd. Pin the workspace
     // root so local-model retranslation does not fail with localModelUnavailable.
     if let Some(dir) = legacy_working_dir(app) {
         command.current_dir(dir);
     }
-    let mut child = command
+    let child = command
         .spawn()
         .map_err(|error| format!("Could not run {}: {error}", binary.display()))?;
 
-    // Stream each cumulative partial into the shared state file as it arrives so the toast grows the
-    // translation in place (matching the Cmd+C flow), instead of the text popping in fully formed.
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Could not capture retranslation output.".to_string())?;
-    let mut final_text: Option<String> = None;
-    for line in BufReader::new(stdout).lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(_) => break,
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        // Non-JSON noise (e.g. a local backend's diagnostics) is skipped, not fatal.
-        let event: PreviewStreamEvent = match serde_json::from_str(trimmed) {
-            Ok(event) => event,
-            Err(_) => continue,
-        };
-        if let Some(partial) = event.partial {
-            state.mode = "translated".to_string();
-            state.translated_text = partial;
-            state.translated_image_url = None;
-            state.error_text = None;
-            let _ = write_translation_preview_state(app, &state);
-        } else if let Some(text) = event.final_text {
-            final_text = Some(text);
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("Could not run {}: {error}", binary.display()))?;
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if output.status.success() {
-        // Prefer the explicit final line; fall back to the last streamed partial if it never arrived.
-        let text = final_text.unwrap_or_else(|| state.translated_text.clone());
-        if text.trim().is_empty() {
-            state.mode = "error".to_string();
-            state.error_text = Some(first_non_empty(&stderr, "Translation produced no text."));
-        } else {
+    let outcome = stream_retranslation(child, |partial| {
+        state.mode = "translated".to_string();
+        state.translated_text = partial.to_string();
+        state.translated_image_url = None;
+        state.error_text = None;
+        let _ = write_translation_preview_state(app, &state);
+    });
+    match outcome {
+        Ok(text) => {
             state.mode = "translated".to_string();
             state.translated_text = text;
             state.error_text = None;
         }
-    } else {
-        state.mode = "error".to_string();
-        state.error_text = Some(first_non_empty(&stderr, "Translation failed."));
+        Err(message) => {
+            state.mode = "error".to_string();
+            state.error_text = Some(message);
+        }
     }
     write_translation_preview_state(app, &state)?;
     Ok(state)
@@ -5806,6 +5806,46 @@ mod tests {
         let multiline: PreviewStreamEvent =
             serde_json::from_str("{\"partial\":\"a\\nb\"}").unwrap();
         assert_eq!(multiline.partial.as_deref(), Some("a\nb"));
+    }
+
+    fn retranslate_with_fake_cli(script: &str) -> (Vec<String>, Result<String, String>) {
+        let child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut partials = Vec::new();
+        let outcome = stream_retranslation(child, |partial| partials.push(partial.to_string()));
+        (partials, outcome)
+    }
+
+    #[test]
+    fn retranslation_streams_partials_and_returns_the_final_text() {
+        let (partials, outcome) = retranslate_with_fake_cli(
+            r#"echo '{"partial":"안녕"}'; echo 'backend noise'; echo '{"final":"안녕하세요"}'"#,
+        );
+        assert_eq!(partials, ["안녕"]);
+        assert_eq!(outcome.as_deref(), Ok("안녕하세요"));
+    }
+
+    #[test]
+    fn failed_retranslation_shows_the_message_the_cli_reports() {
+        let (_, outcome) = retranslate_with_fake_cli(
+            r#"echo 'runtime noise' >&2; echo '{"error":"The engine is unavailable. Try again."}'; exit 1"#,
+        );
+        assert_eq!(
+            outcome,
+            Err("The engine is unavailable. Try again.".to_string())
+        );
+    }
+
+    #[test]
+    fn crashed_retranslation_never_shows_the_runtime_crash_text() {
+        let (_, outcome) = retranslate_with_fake_cli(
+            "echo 'Swift/ErrorType.swift:254: Fatal error: Error raised at top level' >&2; kill -TRAP $$",
+        );
+        assert_eq!(outcome, Err("Translation failed.".to_string()));
     }
 
     #[test]
